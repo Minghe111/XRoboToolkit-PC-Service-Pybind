@@ -4,6 +4,8 @@
 #include <thread>
 #include <iostream>
 #include <mutex>
+#include <chrono>
+#include <cstring>
 #include <sstream>
 #include <array>
 #include <nlohmann/json.hpp>
@@ -30,6 +32,11 @@ std::array<std::array<double, 6>, 24> BodyJointsAcceleration;  // Acceleration a
 std::array<int64_t, 24> BodyJointsTimestamp;  // IMU timestamp for each joint
 int64_t BodyTimeStampNs = 0;  // Body data timestamp
 bool BodyDataAvailable = false;  // Flag to indicate if body data is available
+// 诊断计数 (2026-07-21): 每收到一帧含 "Body" 段的状态就 +1。用于区分骨架冻结的两种成因:
+//   计数在涨但 pose 签名不变 = PC-Service 每帧都发 Body、内容却冻 (头显体感冻结);
+//   计数不涨 = PC-Service 干脆不再发 Body 段 (会话/PC-Service 侧断)。
+int64_t BodyParseCount = 0;   // "Body" 段被解析的累计次数
+int64_t BodyPresentCount = 0; // value 里出现 "Body" 键的累计次数 (无论 joints 是否有效)
 
 std::array<std::array<double, 7>, 3> MotionTrackerPose;  // Position and rotation for each joint
 std::array<std::array<double, 6>, 3> MotionTrackerVelocity;  // Velocity and angular velocity for each joint
@@ -57,6 +64,26 @@ bool RightSecondaryButton;
 
 int64_t TimeStampNs;
 
+// Application-layer receive diagnostics.  These clocks describe when the
+// vendor SDK delivered a complete PXREADeviceStateJson callback on this host;
+// they deliberately do not reuse the source envelope timeStampNs because the
+// latter is observed to repeat while Body sections continue to arrive.
+uint64_t JsonRxCount = 0;
+uint64_t JsonRxBytes = 0;
+uint64_t LeftControllerRxCount = 0;
+uint64_t RightControllerRxCount = 0;
+uint64_t HeadRxCount = 0;
+uint64_t BodyRxCount = 0;
+uint64_t DisconnectCount = 0;
+uint64_t ParseErrorCount = 0;
+int64_t JsonLastRxMonoNs = 0;
+int64_t LeftControllerLastRxMonoNs = 0;
+int64_t RightControllerLastRxMonoNs = 0;
+int64_t HeadLastRxMonoNs = 0;
+int64_t BodyLastRxMonoNs = 0;
+bool ServerConnected = false;
+bool DeviceConnected = false;
+
 std::mutex leftMutex;
 std::mutex rightMutex;
 std::mutex headsetPoseMutex;
@@ -65,8 +92,27 @@ std::mutex leftHandMutex;
 std::mutex rightHandMutex;
 std::mutex bodyMutex;  // Mutex for body tracking data
 std::mutex motionMutex;
+std::mutex streamDiagMutex;
+
+static int64_t monotonicNowNs();
+static void recordParseError();
+static void neutralizeControllers();
 
 
+
+// 每段独立守护: 单段坏数据只丢该段, 不再中断整帧(旧实现一处 json 异常会饿死后续所有段,
+// 包括 timeStampNs → 消费端 watchdog 误判断流)。同时兜住 std::stod 抛的
+// std::invalid_argument/out_of_range —— 它们不是 json::exception, 旧 catch 接不住,
+// 异常逃逸 C 回调边界会直接 std::terminate 整个进程。
+template <typename F>
+static void guardedSection(const char* tag, F&& fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        recordParseError();
+        std::cerr << "state parse [" << tag << "] error: " << e.what() << std::endl;
+    }
+}
 
 std::array<double, 7> stringToPoseArray(const std::string& poseStr) {
     std::array<double, 7> result{0};
@@ -95,29 +141,72 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
     switch (type)
     {
     case PXREAServerConnect:
+        {
+            std::lock_guard<std::mutex> lock(streamDiagMutex);
+            ServerConnected = true;
+        }
         std::cout << "server connect\n" << std::endl;
         break;
     case PXREAServerDisconnect:
+        {
+            std::lock_guard<std::mutex> lock(streamDiagMutex);
+            ServerConnected = DeviceConnected = false;
+            DisconnectCount++;
+        }
+        neutralizeControllers();
         std::cout << "server disconnect\n" << std::endl;
         break;
     case PXREADeviceFind:
         std::cout << "device found\n" << (const char*)userData << std::endl;
         break;
     case PXREADeviceMissing:
+        {
+            std::lock_guard<std::mutex> lock(streamDiagMutex);
+            DeviceConnected = false;
+            DisconnectCount++;
+        }
+        neutralizeControllers();
         std::cout << "device missing\n" << (const char*)userData << std::endl;
         break;
     case PXREADeviceConnect:
+        {
+            std::lock_guard<std::mutex> lock(streamDiagMutex);
+            ServerConnected = DeviceConnected = true;
+        }
         std::cout << "device connect\n" << (const char*)userData << status << std::endl;
         break;
     case PXREADeviceStateJson:
         auto& dsj = *((PXREADevStateJson*)userData);
-        
+        const int64_t rxMonoNs = monotonicNowNs();
+        {
+            std::lock_guard<std::mutex> lock(streamDiagMutex);
+            JsonRxCount++;
+            JsonRxBytes += dsj.stateJson ? std::strlen(dsj.stateJson) : 0;
+            JsonLastRxMonoNs = rxMonoNs;
+            ServerConnected = DeviceConnected = true;  // a state frame is positive liveness evidence
+        }
+
+        if (dsj.stateJson == nullptr) {
+            recordParseError();
+            std::cerr << "state parse [envelope] error: null stateJson" << std::endl;
+            break;
+        }
 
         try {
             json data = json::parse(dsj.stateJson);
             if (data.contains("value")) {
                 auto value = json::parse(data["value"].get<std::string>());
-                if (value["Controller"].contains("left")) {
+                // Source envelope timestamp is diagnostic-only.  Parse it early
+                // so it stays observable even when another section is malformed.
+                guardedSection("timeStampNs", [&] {
+                if (value.contains("timeStampNs")) {
+                    std::lock_guard<std::mutex> lock(timestampMutex);
+                    TimeStampNs = value["timeStampNs"].get<int64_t>();
+                }
+                });
+                guardedSection("controller.left", [&] {
+                if (value.contains("Controller") && value["Controller"].is_object()
+                        && value["Controller"].contains("left")) {
                     auto& left = value["Controller"]["left"];
                     {
                         std::lock_guard<std::mutex> lock(leftMutex);
@@ -131,8 +220,14 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         LeftPrimaryButton = left["primaryButton"].get<bool>();
                         LeftSecondaryButton = left["secondaryButton"].get<bool>();
                     }
+                    std::lock_guard<std::mutex> diagLock(streamDiagMutex);
+                    LeftControllerRxCount++;
+                    LeftControllerLastRxMonoNs = rxMonoNs;
                 }
-                if (value["Controller"].contains("right")) {
+                });
+                guardedSection("controller.right", [&] {
+                if (value.contains("Controller") && value["Controller"].is_object()
+                        && value["Controller"].contains("right")) {
                     auto& right = value["Controller"]["right"];
                     {
                         std::lock_guard<std::mutex> lock(rightMutex);
@@ -146,19 +241,26 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         RightPrimaryButton = right["primaryButton"].get<bool>();
                         RightSecondaryButton = right["secondaryButton"].get<bool>();
                     }
+                    std::lock_guard<std::mutex> diagLock(streamDiagMutex);
+                    RightControllerRxCount++;
+                    RightControllerLastRxMonoNs = rxMonoNs;
                 }
+                });
+                guardedSection("head", [&] {
                 if (value.contains("Head")) {
                     auto& headset = value["Head"];
                     {
                         std::lock_guard<std::mutex> lock(headsetPoseMutex);
                         HeadsetPose = stringToPoseArray(headset["pose"].get<std::string>());
                     }
+                    std::lock_guard<std::mutex> diagLock(streamDiagMutex);
+                    HeadRxCount++;
+                    HeadLastRxMonoNs = rxMonoNs;
                 }
-                if (value.contains("timeStampNs")) {
-                    std::lock_guard<std::mutex> lock(timestampMutex);
-                    TimeStampNs = value["timeStampNs"].get<int64_t>();
-                }
-                if (value["Hand"].contains("leftHand")) {
+                });
+                guardedSection("hand.left", [&] {
+                if (value.contains("Hand") && value["Hand"].is_object()
+                        && value["Hand"].contains("leftHand")) {
                     auto& leftHand = value["Hand"]["leftHand"];
                     {
                         std::lock_guard<std::mutex> lock(leftHandMutex);
@@ -170,7 +272,10 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         }
                     }
                 }
-                if (value["Hand"].contains("rightHand")) {
+                });
+                guardedSection("hand.right", [&] {
+                if (value.contains("Hand") && value["Hand"].is_object()
+                        && value["Hand"].contains("rightHand")) {
                     auto& rightHand = value["Hand"]["rightHand"];
                     {
                         std::lock_guard<std::mutex> lock(rightHandMutex);
@@ -181,49 +286,72 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         }
                     }
                 }
+                });
                 // Parse Body data for whole body motion capture
+                guardedSection("body", [&] {
                 if (value.contains("Body")) {
                     auto& body = value["Body"];
                     {
                         std::lock_guard<std::mutex> lock(bodyMutex);
-                        
+                        BodyPresentCount++;   // "Body" 键出现 (无论 joints 有效与否)
+
                         if (body.contains("timeStampNs")) {
                             BodyTimeStampNs = body["timeStampNs"].get<int64_t>();
                         }
-                        
+
                         if (body.contains("joints") && body["joints"].is_array()) {
+                            BodyParseCount++;   // 真正带 joints 数组的 Body 帧
                             auto joints = body["joints"];
                             int jointCount = std::min(static_cast<int>(joints.size()), 24);
-                            
+                            // 逐关节守护 (2026-07-21): 单关节坏字段 (如追踪器掉线时 "p" 为空串,
+                            // stod 抛异常) 曾中断整个循环 → 后续关节全部停更 = 骨架缓存冻结,
+                            // 而 controller 段照常 —— 正是真机 "手柄活/骨架僵" 的症状机制。
+                            // 现在坏关节跳过保旧值, 其余关节照常更新; 错误限频打到 stderr。
                             for (int i = 0; i < jointCount; i++) {
-                                auto& joint = joints[i];
-                                
-                                // Parse pose (position and rotation)
-                                if (joint.contains("p")) {
-                                    BodyJointsPose[i] = stringToPoseArray(joint["p"].get<std::string>());
-                                }
-                                
-                                // Parse velocity and angular velocity
-                                if (joint.contains("va")) {
-                                    BodyJointsVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
-                                }
-                                
-                                // Parse acceleration and angular acceleration
-                                if (joint.contains("wva")) {
-                                    BodyJointsAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
-                                }
-                                
-                                // Parse IMU timestamp
-                                if (joint.contains("t")) {
-                                    BodyJointsTimestamp[i] = joint["t"].get<int64_t>();
+                                try {
+                                    auto& joint = joints[i];
+
+                                    // Parse pose (position and rotation)
+                                    if (joint.contains("p")) {
+                                        BodyJointsPose[i] = stringToPoseArray(joint["p"].get<std::string>());
+                                    }
+
+                                    // Parse velocity and angular velocity
+                                    if (joint.contains("va")) {
+                                        BodyJointsVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
+                                    }
+
+                                    // Parse acceleration and angular acceleration
+                                    if (joint.contains("wva")) {
+                                        BodyJointsAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
+                                    }
+
+                                    // Parse IMU timestamp
+                                    if (joint.contains("t")) {
+                                        BodyJointsTimestamp[i] = joint["t"].get<int64_t>();
+                                    }
+                                } catch (const std::exception& e) {
+                                    recordParseError();
+                                    static int64_t lastBodyWarnNs = 0;
+                                    int64_t nowNs = BodyTimeStampNs;
+                                    if (nowNs - lastBodyWarnNs > 1000000000LL || lastBodyWarnNs == 0) {
+                                        lastBodyWarnNs = nowNs;
+                                        std::cerr << "state parse [body.joint" << i << "] error: "
+                                                  << e.what() << " (skip, keep old)" << std::endl;
+                                    }
                                 }
                             }
-                            
+
                             BodyDataAvailable = true;
                         }
                     }
+                    std::lock_guard<std::mutex> diagLock(streamDiagMutex);
+                    BodyRxCount++;
+                    BodyLastRxMonoNs = rxMonoNs;
                 }
+                });
                 //parse individual tracker data
+                guardedSection("motion", [&] {
                 if (value.contains("Motion")) {
                     auto& motion = value["Motion"];
                     {
@@ -261,8 +389,12 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         }
                     }
                 }
+                });
             }
-        } catch (const json::exception& e) {
+        } catch (const std::exception& e) {
+            // 外层兜底扩为 std::exception: 信封解析(json::parse/get<string>)之外的任何异常
+            // 都不允许穿出 C 回调边界(那会 std::terminate 整个进程)
+            recordParseError();
             std::cerr << "JSON parsing error: " << e.what() << std::endl;
         }
             break;
@@ -431,6 +563,12 @@ int64_t getBodyTimeStampNs() {
     return BodyTimeStampNs;
 }
 
+// 诊断: 返回 (含Body键帧数, 含joints数组帧数)。计数在涨=PC-Service还在发Body。
+std::array<int64_t, 2> getBodyParseCounts() {
+    std::lock_guard<std::mutex> lock(bodyMutex);
+    return {BodyPresentCount, BodyParseCount};
+}
+
 int numMotionDataAvailable() {
     std::lock_guard<std::mutex> lock(motionMutex);
     return NumMotionDataAvailable;
@@ -477,6 +615,33 @@ int64_t getMotionTimeStampNs() {
     return MotionTimeStampNs;
 }
 
+pybind11::dict getStreamDiagnostics() {
+    int64_t sourceTimestamp = 0;
+    {
+        std::lock_guard<std::mutex> timestampLock(timestampMutex);
+        sourceTimestamp = TimeStampNs;
+    }
+    std::lock_guard<std::mutex> lock(streamDiagMutex);
+    pybind11::dict out;
+    out["json_seq"] = JsonRxCount;
+    out["json_bytes"] = JsonRxBytes;
+    out["json_rx_mono_ns"] = JsonLastRxMonoNs;
+    out["left_controller_seq"] = LeftControllerRxCount;
+    out["left_controller_rx_mono_ns"] = LeftControllerLastRxMonoNs;
+    out["right_controller_seq"] = RightControllerRxCount;
+    out["right_controller_rx_mono_ns"] = RightControllerLastRxMonoNs;
+    out["head_seq"] = HeadRxCount;
+    out["head_rx_mono_ns"] = HeadLastRxMonoNs;
+    out["body_seq"] = BodyRxCount;
+    out["body_rx_mono_ns"] = BodyLastRxMonoNs;
+    out["server_online"] = ServerConnected;
+    out["device_online"] = DeviceConnected;
+    out["disconnect_count"] = DisconnectCount;
+    out["parse_error_count"] = ParseErrorCount;
+    out["source_timestamp"] = sourceTimestamp;
+    return out;
+}
+
 int DeviceControlJsonWrapper(const std::string& dev_id, const std::string& json_str) {
     const int rc = PXREADeviceControlJson(dev_id.c_str(), json_str.c_str());
     if (rc != 0) {
@@ -516,6 +681,8 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("get_Y_button", &getLeftSecondaryButton, "Get the left secondary button state.");
     m.def("get_B_button", &getRightSecondaryButton, "Get the right secondary button state.");
     m.def("get_time_stamp_ns", &getTimeStampNs, "Get the timestamp in nanoseconds.");
+    m.def("get_stream_diagnostics", &getStreamDiagnostics,
+          "Per-section local receive counters, monotonic arrival times, and connection state.");
     m.def("get_left_hand_tracking_state", &getLeftHandTrackingState, "Get the left hand state.");
     m.def("get_right_hand_tracking_state", &getRightHandTrackingState, "Get the right hand state.");
     m.def("get_left_hand_is_active", &getLeftHandIsActive, "Get the left hand tracking quality (0 = low, 1 = high).");
@@ -528,6 +695,7 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("get_body_joints_acceleration", &getBodyJointsAcceleration, "Get the body joints acceleration data (24 joints, 6 values each: ax,ay,az,wax,way,waz).");
     m.def("get_body_joints_timestamp", &getBodyJointsTimestamp, "Get the body joints IMU timestamp data (24 joints).");
     m.def("get_body_timestamp_ns", &getBodyTimeStampNs, "Get the body data timestamp in nanoseconds.");
+    m.def("get_body_parse_counts", &getBodyParseCounts, "Diagnostic: (frames with Body key, frames with joints array).");
 
     // Motion tracker functions
     m.def("num_motion_data_available", &numMotionDataAvailable, "Check if motion tracker data is available.");
@@ -543,4 +711,30 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("send_bytes_to_device", &SendBytesToDeviceWrapper, "Send raw bytes to a device");
     
     m.doc() = "Python bindings for PXREARobot SDK using pybind11.";
+}
+static int64_t monotonicNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void recordParseError() {
+    std::lock_guard<std::mutex> lock(streamDiagMutex);
+    ParseErrorCount++;
+}
+
+static void neutralizeControllers() {
+    {
+        std::lock_guard<std::mutex> lock(leftMutex);
+        LeftControllerPose.fill(0.0);
+        LeftTrigger = LeftGrip = 0.0;
+        LeftAxis = {0.0, 0.0};
+        LeftMenuButton = LeftAxisClick = LeftPrimaryButton = LeftSecondaryButton = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rightMutex);
+        RightControllerPose.fill(0.0);
+        RightTrigger = RightGrip = 0.0;
+        RightAxis = {0.0, 0.0};
+        RightMenuButton = RightAxisClick = RightPrimaryButton = RightSecondaryButton = false;
+    }
 }
