@@ -1,19 +1,54 @@
 # XRoboToolkit-PC-Service-Pybind
 
-This project provides a python interface to extract XR state using XRoboToolkit-PC-Service sdk.
+[PC service](https://github.com/Minghe111/XRoboToolkit-PC-Service) · **Python bindings** · [Simulation examples](https://github.com/Minghe111/XRoboToolkit-Teleop-Sample-Python)
+
+`xrobotoolkit_sdk` exposes headset, controller, hand and body tracking data to Python. This fork extends the [upstream bindings](https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind/tree/c64ccf6acd577a333e03b66fafe8efeeceb511b1) with [per-stream diagnostics and fault isolation](bindings/py_bindings.cpp). A malformed joint can leave an older value in the cache while other joints continue to update. Disconnect events clear the cached controller inputs.
+
+## Is the body stream still updating?
+
+After building this fork and starting the PC service, run this read-only check. It samples received XR messages without sending robot commands.
+
+```python
+import time
+import xrobotoolkit_sdk as xrt
+
+xrt.init()
+try:
+    for _ in range(5):
+        time.sleep(1)
+        state = xrt.get_stream_diagnostics()
+        body, joints = xrt.get_body_parse_counts()
+        print("JSON", state["json_seq"], "head", state["head_seq"],
+              "Body", body, "joints arrays", joints,
+              "parse errors", state["parse_error_count"])
+finally:
+    xrt.close()
+```
+
+| Observation across samples | Next check |
+| --- | --- |
+| `json_seq` stays flat | Inspect `server_online`, `device_online` and `disconnect_count`. |
+| JSON arrives but the first body counter stays flat | Check whether the source is sending a `Body` section. |
+| The body counter rises but the second counter stays flat | Inspect `Body.joints`. The second counter counts arrays, including empty ones. |
+| Both rise but a pose stays fixed | Compare the joint timestamps and poses while moving. An array can contain stale or invalid joints. |
+
+`*_rx_mono_ns` uses the host monotonic clock. Compare successive values on the same host. `source_timestamp` comes from the device message and can repeat. Subtracting these two clocks cannot measure transport latency.
 
 ## Requirements
 
+- Python 3.10 or newer, CMake 3.14 or newer, and a C++17 compiler
+
 - [`pybind11`](https://github.com/pybind/pybind11)
-- [`XRoboRoolkit PC Service`](https://github.com/XR-Robotics/XRoboToolkit-PC-Service#)
+- [`XRoboToolkit PC Service`](https://github.com/XR-Robotics/XRoboToolkit-PC-Service)
 
 ## Building the Project
 ### Ubuntu 22.04
 
-```
-conda remove --name xr --all
-conda create -n xr python=3.10
-conda activate xr
+Run from the root of this fork in a fresh environment. Use a different name if `xr-bindings` already exists.
+
+```bash
+conda create -n xr-bindings python=3.10
+conda activate xr-bindings
 
 mkdir -p tmp
 cd tmp
@@ -27,12 +62,10 @@ mkdir -p include
 cp tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/PXREARobotSDK.h include/
 cp -r tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/nlohmann include/nlohmann/
 cp tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/build/libPXREARobotSDK.so lib/
-# rm -rf tmp
 
 # Build the project
 conda install -c conda-forge pybind11
 
-pip uninstall -y xrobotoolkit_sdk
 python setup.py install
 ```
 ### Linux Ubuntu 22.04 arm64 version (Nvidia orin supported)
@@ -48,6 +81,14 @@ setup_windows.bat
 ```
 
 ## Using the Python Bindings
+
+Check the loaded module if the diagnostics methods are missing. The sample installer may have installed an upstream build.
+
+```bash
+python -c "import xrobotoolkit_sdk as x; print(x.__file__); print(hasattr(x, 'get_stream_diagnostics'))"
+```
+
+The snippets below read the current cache. Allow time for callbacks to arrive after `init()` before interpreting initial values.
 
 **1. Get Controller and Headset Poses**
 
@@ -121,7 +162,7 @@ print(f"Right Hand isActive: {right_hand_is_active}")
 xrt.close()
 ```
 
-**4. Get whole body motion tracking （please refer to this example when check Full Body tracking mode in UNITY app）**
+**4. Read full-body motion tracking with Full Body mode enabled in the Unity app**
 ```python
 import xrobotoolkit_sdk as xrt
 
@@ -167,3 +208,8 @@ xrt.close()
 - 6: Spine2, 7: Left Ankle, 8: Right Ankle, 9: Spine3, 10: Left Foot, 11: Right Foot
 - 12: Neck, 13: Left Collar, 14: Right Collar, 15: Head, 16: Left Shoulder, 17: Right Shoulder
 - 18: Left Elbow, 19: Right Elbow, 20: Left Wrist, 21: Right Wrist, 22: Left Hand, 23: Right Hand
+
+
+## License
+
+See the [license](LICENSE) for the terms of this project.
