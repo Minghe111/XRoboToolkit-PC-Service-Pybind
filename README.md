@@ -4,33 +4,39 @@
 
 `xrobotoolkit_sdk` exposes headset, controller, hand and body tracking data to Python. This fork extends the [upstream bindings](https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind/tree/c64ccf6acd577a333e03b66fafe8efeeceb511b1) with [per-stream diagnostics and fault isolation](bindings/py_bindings.cpp). A malformed joint can leave an older value in the cache while other joints continue to update. Disconnect events clear the cached controller inputs.
 
+## Choose a binding build
+
+| Goal | Where to start | What to expect |
+| --- | --- | --- |
+| Read poses in a teleoperation example | [Upstream package at `8941e1d`](https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind/tree/8941e1dbbf4313fe83846f82984eaa8c992690bf) | Version 1.1.0 uses `python -m pip install xrobotoolkit-sdk`. Its wheels bundle the platform SDK. |
+| Investigate stale or partial body frames | [This fork’s source build](#building-the-project) | [Version 1.0.2](setup.py) includes `get_stream_diagnostics()` and `get_body_parse_counts()`. The upstream revision above lacks these two methods. |
+
+Both builds import as `xrobotoolkit_sdk`. Use separate environments when comparing them. An installer that clones upstream and runs `bash setup_ubuntu.sh` expects an older layout. Upstream removed that script. This fork retains [its own Ubuntu installer](setup_ubuntu.sh).
+
+Check the loaded extension before opening the service. The feature check also works when the package version alone is ambiguous.
+
+```bash
+python -c "import xrobotoolkit_sdk as x; print(x.__file__); print({name: hasattr(x, name) for name in ('get_stream_diagnostics', 'get_body_parse_counts', 'get_body_joints_timestamp')})"
+```
+
 ## Is the body stream still updating?
 
-After building this fork and starting the PC service, run this read-only check. It samples received XR messages without sending robot commands.
+The [body stream example](examples/check_body_stream.py) compares five successive one-second windows. It reads counters and joint timestamps without sending robot commands. First run the offline tests with synthetic snapshots. The second command needs this fork’s extension, the PC service and a connected headset with body tracking enabled.
 
-```python
-import time
-import xrobotoolkit_sdk as xrt
-
-xrt.init()
-try:
-    for _ in range(5):
-        time.sleep(1)
-        state = xrt.get_stream_diagnostics()
-        body, joints = xrt.get_body_parse_counts()
-        print("JSON", state["json_seq"], "head", state["head_seq"],
-              "Body", body, "joints arrays", joints,
-              "parse errors", state["parse_error_count"])
-finally:
-    xrt.close()
+```bash
+python -m unittest discover -s examples -p test_check_body_stream.py
+python examples/check_body_stream.py
 ```
 
 | Observation across samples | Next check |
 | --- | --- |
-| `json_seq` stays flat | Inspect `server_online`, `device_online` and `disconnect_count`. |
-| JSON arrives but the first body counter stays flat | Check whether the source is sending a `Body` section. |
-| The body counter rises but the second counter stays flat | Inspect `Body.joints`. The second counter counts arrays, including empty ones. |
-| Both rise but a pose stays fixed | Compare the joint timestamps and poses while moving. An array can contain stale or invalid joints. |
+| `offline` or `new baseline needed` | Check the service and headset connection. A disconnect or a counter reset invalidates the interval. |
+| `json_seq` stays flat | Check state callbacks in the [PC service console](https://github.com/Minghe111/XRoboToolkit-PC-Service/tree/bbc62a93163de8a45128f7b2ae4b13fc6660a957/RoboticsService/SDKDemo/CppSrc/ConsoleDemo). |
+| JSON arrives but `body_present` stays flat | Check whether the source is sending a `Body` section. |
+| `body_present` rises but `joint_arrays` stays flat | Inspect `Body.joints`. The second counter counts arrays, including empty ones. |
+| Both rise but some of the 24 timestamps stay fixed | Compare `advancing`, `unchanged` and `regressed` with `parse_error_count`. A malformed joint can retain an older value while its neighbors update. |
+
+The example reports **counter changes** per window. Its three reads happen separately, so a callback can land between them. Compare several windows before drawing a conclusion. Timestamp progression alone cannot verify the pose values. A parse error may also come from a different section of the packet.
 
 `*_rx_mono_ns` uses the host monotonic clock. Compare successive values on the same host. `source_timestamp` comes from the device message and can repeat. Subtracting these two clocks cannot measure transport latency.
 
@@ -42,7 +48,18 @@ finally:
 - [`XRoboToolkit PC Service`](https://github.com/XR-Robotics/XRoboToolkit-PC-Service)
 
 ## Building the Project
-### Ubuntu 22.04
+
+[CMake](CMakeLists.txt) selects the native library and headers by platform. Check these directories if the Python loader cannot resolve a library or reports the wrong architecture.
+
+| Host | Native library in this checkout | Header directory |
+| --- | --- | --- |
+| Ubuntu x86_64 | `lib/libPXREARobotSDK.so` | `include/` |
+| Ubuntu ARM64 | `lib/aarch64/libPXREARobotSDK.so` | `include/aarch64/` |
+| Windows x64 | `lib/PXREARobotSDK.lib` and `lib/PXREARobotSDK.dll` | `include/` |
+
+The [Orin installer](setup_orin.sh) pulls the service’s `orin` branch. The [Windows installer](setup_windows.bat) copies the x64 SDK and attempts to place the DLL beside the installed extension. If import fails on Windows, verify the DLL is visible to the selected interpreter.
+
+### Ubuntu 22.04 x86_64
 
 Run from the root of this fork in a fresh environment. Use a different name if `xr-bindings` already exists.
 
@@ -53,14 +70,13 @@ conda activate xr-bindings
 mkdir -p tmp
 cd tmp
 git clone https://github.com/XR-Robotics/XRoboToolkit-PC-Service.git
-cd XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK 
+cd XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK
 bash build.sh
 cd ../../../..
 
-mkdir -p lib
-mkdir -p include
+mkdir -p lib include/nlohmann
 cp tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/PXREARobotSDK.h include/
-cp -r tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/nlohmann include/nlohmann/
+cp -r tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/nlohmann/. include/nlohmann/
 cp tmp/XRoboToolkit-PC-Service/RoboticsService/PXREARobotSDK/build/libPXREARobotSDK.so lib/
 
 # Build the project
@@ -68,8 +84,12 @@ conda install -c conda-forge pybind11
 
 python setup.py install
 ```
-### Linux Ubuntu 22.04 arm64 version (Nvidia orin supported)
-```
+
+### Ubuntu 22.04 ARM64 (NVIDIA Orin)
+
+Run this script in a fresh Conda environment. It replaces the installed SDK in that environment.
+
+```bash
 bash setup_orin.sh
 ```
 ### Windows
@@ -82,11 +102,7 @@ setup_windows.bat
 
 ## Using the Python Bindings
 
-Check the loaded module if the diagnostics methods are missing. The sample installer may have installed an upstream build.
-
-```bash
-python -c "import xrobotoolkit_sdk as x; print(x.__file__); print(hasattr(x, 'get_stream_diagnostics'))"
-```
+If the diagnostics methods are missing, [check which build is loaded](#choose-a-binding-build).
 
 The snippets below read the current cache. Allow time for callbacks to arrive after `init()` before interpreting initial values.
 
