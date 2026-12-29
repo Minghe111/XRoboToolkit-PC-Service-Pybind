@@ -1,6 +1,6 @@
 # XRoboToolkit-PC-Service-Pybind
 
-[PC service](https://github.com/Minghe111/XRoboToolkit-PC-Service) · **Python bindings** · [Simulation examples](https://github.com/Minghe111/XRoboToolkit-Teleop-Sample-Python)
+[PC service](https://github.com/XR-Robotics/XRoboToolkit-PC-Service) · **Python bindings** · [Simulation examples](https://github.com/XR-Robotics/XRoboToolkit-Teleop-Sample-Python)
 
 `xrobotoolkit_sdk` exposes headset, controller, hand and body tracking data to Python. This fork extends the [upstream bindings](https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind/tree/c64ccf6acd577a333e03b66fafe8efeeceb511b1) with [per-stream diagnostics and fault isolation](bindings/py_bindings.cpp). A malformed joint can leave an older value in the cache while other joints continue to update. Disconnect events clear the cached controller inputs.
 
@@ -31,7 +31,7 @@ python examples/check_body_stream.py
 | Observation across samples | Next check |
 | --- | --- |
 | `offline` or `new baseline needed` | Check the service and headset connection. A disconnect or a counter reset invalidates the interval. |
-| `json_seq` stays flat | Check state callbacks in the [PC service console](https://github.com/Minghe111/XRoboToolkit-PC-Service/tree/bbc62a93163de8a45128f7b2ae4b13fc6660a957/RoboticsService/SDKDemo/CppSrc/ConsoleDemo). |
+| `json_seq` stays flat | Check state callbacks in the [PC service console](https://github.com/XR-Robotics/XRoboToolkit-PC-Service/tree/85bac4dbc1fd5cef42c74a160d9c30aa3491f122/RoboticsService/SDKDemo/CppSrc/ConsoleDemo). |
 | JSON arrives but `body_present` stays flat | Check whether the source is sending a `Body` section. |
 | `body_present` rises but `joint_arrays` stays flat | Inspect `Body.joints`. The second counter counts arrays, including empty ones. |
 | Both rise but some of the 24 timestamps stay fixed | Compare `advancing`, `unchanged` and `regressed` with `parse_error_count`. A malformed joint can retain an older value while its neighbors update. |
